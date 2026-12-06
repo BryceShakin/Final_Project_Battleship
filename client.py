@@ -72,6 +72,8 @@ def display_state_update(message):
         else:
             print("\nPlace your ships!")
 
+    elif phase == "PLAYING" and payload.get("paused", False):
+        print("\nGame paused: waiting for opponent to reconnect.")
     elif phase == "PLAYING":
         if payload["active_player"] == role:
             print("\n>>> YOUR TURN! <<<")
@@ -113,8 +115,13 @@ def receive_messages(client_socket):
 
                 try:
                     message = json.loads(line.decode("utf-8"))
-                    if message.get("msg_type") == "STATE_UPDATE":
+                    if message.get("msg_type") in ("STATE_UPDATE", "STATE_RESUME"):
+                        if message["msg_type"] == "STATE_RESUME":
+                            print("\n[STATE_RESUME] Match state restored.")
                         display_state_update(message)
+                    elif message.get("msg_type") == "TEMPORARILY_DISCONNECTED":
+                        print("\n[TEMPORARILY_DISCONNECTED] Game paused; "
+                              "waiting for player to reconnect.")
                     else:
                         print(f"\n[SERVER RESPONSE] {message}")
 
@@ -455,6 +462,8 @@ def main():
             message = json.dumps(disconnect_message) + "\n"
             client_socket.sendall(message.encode("utf-8"))
 
+    except (KeyboardInterrupt, EOFError):
+        print("\n[DISCONNECTED] Relaunch with the same name to resume within 60 seconds.")
     except OSError as error:
         print(f"[ERROR] Connection failed: {error}")
         sys.exit(1)

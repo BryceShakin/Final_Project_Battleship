@@ -152,3 +152,154 @@ Clients will use this domain name to locate and connect to the Battleship game s
   it and the power-up is removed from the board.
 - Each collected power-up can be used only once and cannot be used
   during the same turn it was collected.
+
+## Software Requirements
+
+- Python 3 (tested with Python 3.12.3)
+- A terminal or command-line interface
+- Cisco Modeling Labs (CML) for network deployment and testing
+- Wireshark for packet capture analysis
+
+The application uses Python standard libraries, so no additional Python packages are required.
+
+## Installation
+
+Clone the GitHub repository:
+
+```bash
+git clone https://github.com/BryceShakin/Final_Project_Battleship.git
+cd Final_Project_Battleship
+```
+
+## Running the Game Locally
+
+Open three separate terminals.
+
+### Terminal 1 - Server
+
+```bash
+python3 server.py -p 8080
+```
+
+### Terminal 2 - Client 1
+
+```bash
+python3 client.py -i localhost -p 8080
+```
+
+### Terminal 3 - Client 2
+
+```bash
+python3 client.py -i localhost -p 8080
+```
+
+Enter a different player name for each client and follow the game instructions displayed in the terminal.
+
+## Command-Line Arguments
+
+| Argument | Description |
+|---|---|
+| `-i` | Specifies the server's IP address or hostname for the client. |
+| `-p` | Specifies the TCP port used for communication. |
+
+## Network Deployment in CML
+
+The application was deployed using three Ubuntu nodes connected to a single Cisco IOSv router.
+
+| Node | IP Address | Default Gateway |
+|---|---|---|
+| BS-Client1 | 192.168.10.3/24 | 192.168.10.1 |
+| BS-Client2 | 192.168.11.3/24 | 192.168.11.1 |
+| BS-Server | 192.168.20.100/24 | 192.168.20.1 |
+
+The router provides DHCP, DNS, and routing between the three subnets. The clients receive their IP addresses dynamically through DHCP, while the server uses a static IP address.
+
+The original Alpine nodes were replaced with Ubuntu during Sprint 5 because Ubuntu already included Python.
+
+Due to issues with the External Connector, the Python files were transferred using Base64 encoding and an internal HTTP server.
+
+After transferring the Python files and configuring the network, run the following commands.
+
+### BS-Server
+
+```bash
+python3 server.py -p 8080
+```
+
+### BS-Client1 and BS-Client2
+
+```bash
+python3 client.py -i server.shakin.edu -p 8080
+```
+
+## Concurrency Model
+
+The server uses selectors to monitor multiple client connections through a single event loop. This allows the server to handle incoming messages and disconnections from either player.
+
+The client uses threading to receive server messages while allowing the player to enter commands.
+
+The server maintains the authoritative game state, including player boards, scores, power-up inventories, and turn order.
+
+## Stateful Disconnection and Reconnection
+
+If a player disconnects during an active game, the server preserves the game state in memory for a 60-second grace period.
+
+During this period:
+
+- The game is paused.
+- The remaining player receives a disconnection notification.
+- The disconnected player can restart the client using their original player name.
+- The server recognizes the returning player and sends a STATE_RESUME message.
+- Both players can continue playing without losing their previous progress.
+
+If the player fails to reconnect within the grace period, the game ends by forfeit.
+
+Game state is currently stored in memory and will not survive a server shutdown.
+
+## Network Degradation Testing
+
+During Sprint 5, network impairments were applied to the link between the router and game server.
+
+| Parameter | Configured Value |
+|---|---|
+| Latency | 200 ms |
+| Jitter | 20 ms |
+| Packet Loss | 10% |
+
+Wireshark was used to analyze TCP retransmissions, duplicate ACKs, out-of-order segments, RTT delays, and retransmission timeouts.
+
+The application remained playable under the degraded network conditions and successfully resumed gameplay after a client disconnected and reconnected.
+
+## Repository Layout
+
+| File or Directory | Description |
+|---|---|
+| `README.md` | Project description, game rules, and execution instructions. |
+| `client.py` | Client application and terminal-based user interface. |
+| `server.py` | Server application and authoritative game state management. |
+| `sprint_0_sow.md` | Project statement of work. |
+| `sprint_1_protocol.md` | Custom application protocol specification. |
+| `sprint_1_fsm.md` | Finite state machine specification. |
+| `sprint_2_concurrency.md` | Concurrency architecture and design. |
+| `sprint_4_topology.yaml` | Original CML network topology. |
+| `sprint_4_network_report.md` | Network configuration and connectivity verification. |
+| `sprint_4_dns_lookup.pcap` | DNS resolution packet capture. |
+| `sprint_5_topology.yaml` | Updated CML topology using Ubuntu nodes. |
+| `sprint_5_report.md` | Network degradation testing, reconnection testing, and project retrospective. |
+| `sprint_5_degraded_network.pcap` | Packet capture recorded under degraded network conditions. |
+| `sprint_5_images/` | Screenshots documenting Sprint 5 testing results. |
+
+## Future Improvements
+
+- Graphical user interface instead of just the terminal.
+- Automatic reconnection using a unique session ID.
+- Saving game state to a file in case the server crashes.
+- Player logins for authentication and identification.
+
+## Author
+
+Bryce Shakin
+
+CS-457: Computer Networks and the Internet
+
+Colorado State University

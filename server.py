@@ -4,6 +4,9 @@ import argparse
 import selectors
 import socket
 
+RECONNECT_GRACE_PERIOD = 60
+disconnected_players = {}
+
 
 def accept_connection(server_socket, selector):
     """Accept and register a new client connection."""
@@ -78,6 +81,18 @@ def handle_client(client_socket, selector, players):
                     })
                     continue
 
+                expire_disconnected_players(selector, players)
+                if connection["player_id"] is None and player_id in disconnected_players:
+                    resume_player(client_socket, selector, players, connection, player_id)
+                    continue
+                if disconnected_players or any(
+                    selector.get_key(sock).data.get("match") is not None
+                    or selector.get_key(sock).data.get("match_finished", False)
+                    for sock in players
+                ):
+                    send_error(client_socket, selector, "INVALID_ACTION",
+                               "Existing match is reserved; use your original name")
+                    continue
                 existing_names = [
                     selector.get_key(sock).data["player_id"]
                     for sock in players
@@ -127,6 +142,10 @@ def handle_client(client_socket, selector, players):
             
             
             elif message.get("msg_type") == "MOVE":
+                if disconnected_players:
+                    send_error(client_socket, selector, "INVALID_ACTION",
+                               "Game paused while a player reconnects")
+                    continue
                 payload = message.get("payload")
 
                 if isinstance(payload, dict):
@@ -567,7 +586,8 @@ def start_game(selector, players):
 
 
 def send_game_updates(
-        selector, players, radar_user=None, radar_result=None
+        selector, players, radar_user=None, radar_result=None,
+        msg_type="STATE_UPDATE"
 ):
     """Send the current game state to both players."""
     match = selector.get_key(players[0]).data["match"]
@@ -580,8 +600,10 @@ def send_game_updates(
             connection["role"]
         )
 
+        update["msg_type"] = msg_type
         payload = update["payload"]
         payload["phase"] = match["phase"]
+        payload["paused"] = bool(disconnected_players)
         payload["setup_accepted"] = True
 
         payload["board_state"] = {
@@ -1540,7 +1562,98 @@ def handle_shield(client_socket, selector, players, message):
 
 
 
+def notify_pause(selector, players):
+    for sock in players:
+        queue_message(sock, selector, {
+            "msg_type": "TEMPORARILY_DISCONNECTED",
+            "timestamp": int(time.time()),
+            "payload": {
+                "players": list(disconnected_players),
+                "grace_period": RECONNECT_GRACE_PERIOD
+            }
+        })
+
+
+def resume_player(client_socket, selector, players, connection, player_id):
+    saved = disconnected_players.pop(player_id)["connection"]
+    # Keep the new socket's input buffer, including any already received lines.
+    # Replace only its game data; never replay the old outgoing byte buffer.
+    incoming = connection["buffer"]
+    connection.update(saved)
+    connection["buffer"] = incoming
+    connection["outgoing"] = bytearray()
+    connection["closed"] = False
+    connection["status"] = "CONNECTED"
+    players.append(client_socket)
+    players.sort(key=lambda sock: selector.get_key(sock).data["role"])
+    match = connection["match"]
+    print(f"[STATE_RESUME] {player_id} reattached as {connection['role']}; "
+          f"scores={match['player_1_score']}:{match['player_2_score']}, "
+          f"turn={match['active_player']}")
+    send_game_updates(selector, players, msg_type="STATE_RESUME")
+    if disconnected_players:
+        notify_pause(selector, players)
+
+
+def expire_disconnected_players(selector, players):
+    now = time.monotonic()
+    expired = next((name for name, session in disconnected_players.items()
+                    if now >= session["deadline"]), None)
+    if expired is None:
+        return
+    connection = disconnected_players[expired]["connection"]
+    match = connection["match"]
+    match["phase"] = "GAME_OVER"
+    match["attacks_remaining"] = 0
+    disconnected_players.clear()
+    print(f"[FORFEIT] {expired}: reconnect grace period expired")
+    if players:
+        send_game_updates(selector, players)
+        for sock in players:
+            opponent = selector.get_key(sock).data
+            opponent["match_finished"] = True
+            queue_message(sock, selector, {
+                "msg_type": "GAME_OVER",
+                "timestamp": int(time.time()),
+                "payload": {
+                    "outcome": "FORFEIT",
+                    "winner": opponent["role"],
+                    "forfeiting_player": connection["role"],
+                    "player_1_score": match["player_1_score"],
+                    "player_2_score": match["player_2_score"]
+                }
+            })
+
+
 def disconnect_client(client_socket, selector, players):
+    """Preserve active matches; otherwise use the original cleanup."""
+    try:
+        connection = selector.get_key(client_socket).data
+    except (KeyError, ValueError):
+        return
+    match = connection.get("match")
+    if client_socket not in players or not match or match["phase"] != "PLAYING":
+        legacy_disconnect_client(client_socket, selector, players)
+        return
+    player_id = connection["player_id"]
+    connection["closed"] = True
+    connection["status"] = "TEMPORARILY_DISCONNECTED"
+    connection["buffer"] = bytearray()
+    connection["outgoing"] = bytearray()
+    disconnected_players[player_id] = {
+        "connection": connection,
+        "deadline": time.monotonic() + RECONNECT_GRACE_PERIOD
+    }
+    players.remove(client_socket)
+    selector.unregister(client_socket)
+    client_socket.close()
+    print(f"[TEMPORARILY_DISCONNECTED] {player_id}; grace period=60 seconds")
+    print(f"[STATE_PRESERVED] scores={match['player_1_score']}:{match['player_2_score']}, "
+          f"turn={match['active_player']}; boards retained in memory")
+    notify_pause(selector, players)
+
+
+def legacy_disconnect_client(client_socket, selector, players):
     """Clean up a player and handle a possible forfeit."""
     try:
         connection = selector.get_key(client_socket).data
@@ -1661,7 +1774,8 @@ def main():
 
         
         while True:
-            events = selector.select()
+            events = selector.select(timeout=0.5)
+            expire_disconnected_players(selector, players)
 
             for key, mask in events:
                 if key.fileobj is server_socket:
@@ -1684,18 +1798,12 @@ def main():
         print("\n[SERVER] Shutting down...")
 
     finally:
-        for key, mask in events:
-            if key.fileobj is server_socket:
-                accept_connection(server_socket, selector)
-            else:
-                if mask & selectors.EVENT_READ:
-                    handle_client(key.fileobj, selector)
-
-                if (
-                    mask & selectors.EVENT_WRITE
-                    and key.fileobj.fileno() != -1
-                ):
-                    write_client(key.fileobj, selector)
+        for key in list(selector.get_map().values()):
+            selector.unregister(key.fileobj)
+            key.fileobj.close()
+        selector.close()
+        server_socket.close()
+        disconnected_players.clear()
 
 
 if __name__ == "__main__":
