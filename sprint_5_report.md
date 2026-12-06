@@ -180,3 +180,7 @@ These libraries work together to provide reliable network communication, manage 
 ---
 
 ## Video Walkthrough
+
+## Video Walkthrough
+
+[Download the Sprint 5 Video Walkthrough](https://github.com/BryceShakin/Final_Project_Battleship/releases/download/v1.0/sprint_5_walkthrough.mp4)
